@@ -17,7 +17,7 @@ use gpui::{
     MouseDownEvent, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
-use modals::{ActiveModal, AddGameForm, GameConfigForm, RouletteState, SmartFilter};
+use modals::{ActiveModal, AddGameForm, BnetInstallForm, GameConfigForm, RouletteState, SmartFilter};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -193,6 +193,17 @@ struct YoruApp {
     git_status: GitSyncStatus,
     settings_focus: Option<usize>,
     new_source_url: String,
+
+    // Battle.net (Ribbit / TACT / CASC + Keyring Auto-Login)
+    bnet_live_versions: HashMap<String, yoru_core::bnet::BnetLiveProductStatus>,
+    bnet_loading: bool,
+    bnet_scanned: Vec<yoru_core::bnet::LocalBuildInfo>,
+    bnet_update_checks: HashMap<String, yoru_core::bnet::BnetUpdateCheck>,
+    bnet_dl: yoru_core::bnet::BnetDownloadManager,
+    bnet_autologin: yoru_core::bnet::BnetAutoLoginGuard,
+    bnet_email_draft: String,
+    bnet_pass_draft: String,
+    bnet_has_saved_pass: bool,
 }
 
 impl Focusable for YoruApp {
@@ -207,8 +218,9 @@ impl YoruApp {
         tracker: Arc<RunningTracker>,
         discord: Arc<DiscordRpc>,
         #[allow(dead_code)]
-    audio_viz: Arc<AudioVizManager>,
+        audio_viz: Arc<AudioVizManager>,
         events: EventBus,
+        bnet_autologin: yoru_core::bnet::BnetAutoLoginGuard,
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = db.get_settings().unwrap_or_default();
@@ -235,6 +247,74 @@ impl YoruApp {
 
         if settings.audio_wave_enabled {
             audio_viz.set_enabled(events.clone(), true);
+        }
+
+        // Auto-check Battle.net updates & bgdl pre-downloads for installed bnet games on startup
+        {
+            let bnet_targets: Vec<(String, String, String)> = games
+                .iter()
+                .flat_map(|g| g.targets.iter())
+                .filter(|tg| tg.runner_type == "bnet" && tg.is_installed)
+                .map(|tg| {
+                    let prod = tg
+                        .env_vars
+                        .get("YORU_BNET_PRODUCT")
+                        .cloned()
+                        .unwrap_or_else(|| "pro".to_string());
+                    let reg = tg
+                        .env_vars
+                        .get("YORU_BNET_REGION")
+                        .cloned()
+                        .unwrap_or_else(|| settings.bnet_region.clone());
+                    let dir = tg.install_dir.clone().unwrap_or_default();
+                    (prod, reg, dir)
+                })
+                .collect();
+            if !bnet_targets.is_empty() {
+                let bg_bnet = cx.background_executor().clone();
+                cx.spawn(async move |this, cx| {
+                    let checks = bg_bnet
+                        .spawn(async move {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .ok()?;
+                            let mut out = Vec::new();
+                            for (prod, reg, dir) in bnet_targets {
+                                if let Ok(c) = rt.block_on(yoru_core::bnet::check_game_update(
+                                    std::path::Path::new(&dir),
+                                    &prod,
+                                    &reg,
+                                )) {
+                                    out.push(c);
+                                }
+                            }
+                            Some(out)
+                        })
+                        .await
+                        .unwrap_or_default();
+                    let _ = this.update(cx, |app, cx| {
+                        let mut updates = 0usize;
+                        let mut predls = 0usize;
+                        for c in checks {
+                            if c.update_available {
+                                updates += 1;
+                            }
+                            if c.predownload_available {
+                                predls += 1;
+                            }
+                            app.bnet_update_checks.insert(c.product.clone(), c);
+                        }
+                        if updates > 0 {
+                            app.toast(format!("Battle.net: доступно обновлений — {updates}"));
+                        } else if predls > 0 {
+                            app.toast(format!("Battle.net: доступна предзагрузка патча ({predls})"));
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
 
         let mut rx = events.subscribe();
@@ -273,6 +353,9 @@ impl YoruApp {
         .detach();
 
         let now = Instant::now();
+        let (bnet_saved_email, bnet_saved_pass) = yoru_core::bnet::load_credentials();
+        let bnet_has_saved_pass = bnet_saved_pass.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+
         Self {
             db,
             tracker,
@@ -380,6 +463,15 @@ impl YoruApp {
             git_status,
             settings_focus: None,
             new_source_url: String::new(),
+            bnet_live_versions: HashMap::new(),
+            bnet_loading: false,
+            bnet_scanned: Vec::new(),
+            bnet_update_checks: HashMap::new(),
+            bnet_dl: yoru_core::bnet::BnetDownloadManager::default(),
+            bnet_autologin,
+            bnet_email_draft: bnet_saved_email.unwrap_or_default(),
+            bnet_pass_draft: String::new(),
+            bnet_has_saved_pass,
         }
     }
 
@@ -870,7 +962,9 @@ impl YoruApp {
                         }
                     }
                 }
-                ActiveModal::Roulette(_) | ActiveModal::DebugLog(_) => {}
+                ActiveModal::Roulette(_)
+                | ActiveModal::DebugLog(_)
+                | ActiveModal::BnetInstall(_) => {}
                 ActiveModal::ConfirmDeleteCollection { id, name } => {
                     if key == "enter" {
                         let cid = id.clone();
@@ -934,6 +1028,10 @@ impl YoruApp {
                     6 => &mut self.settings.git_sync_repo_url,
                     8 => &mut self.settings.inir_colors_path,
                     9 => &mut self.settings.steam_path,
+                    10 => &mut self.settings.bnet_install_dir,
+                    11 => &mut self.bnet_email_draft,
+                    12 => &mut self.bnet_pass_draft,
+                    13 => &mut self.settings.shader_cache_dir,
                     _ => &mut self.new_source_url,
                 };
                 if let Some(p) = paste_str {
@@ -1160,6 +1258,45 @@ impl YoruApp {
         self.trigger_page_transition();
         art_cache::prefetch_detail_art(game.clone(), self.events.clone());
 
+        // Auto-check Battle.net live version & pre-download (`bgdl`) when opening a Battle.net game
+        if let Some(bt) = game.targets.iter().find(|tg| tg.runner_type == "bnet") {
+            let prod_q = bt
+                .env_vars
+                .get("YORU_BNET_PRODUCT")
+                .cloned()
+                .unwrap_or_else(|| "pro".to_string());
+            let reg_q = bt
+                .env_vars
+                .get("YORU_BNET_REGION")
+                .cloned()
+                .unwrap_or_else(|| self.settings.bnet_region.clone());
+            let dir_q = bt.install_dir.clone().unwrap_or_default();
+            let bg_bn = cx.background_executor().clone();
+            cx.spawn(async move |view, cx| {
+                let res = bg_bn
+                    .spawn(async move {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .ok()?;
+                        rt.block_on(yoru_core::bnet::check_game_update(
+                            std::path::Path::new(&dir_q),
+                            &prod_q,
+                            &reg_q,
+                        ))
+                        .ok()
+                    })
+                    .await;
+                if let Some(info) = res {
+                    let _ = view.update(cx, |app, cx| {
+                        app.bnet_update_checks.insert(info.product.clone(), info);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
         // Async AreWeAntiCheatYet lookup (memory + 24h local cache)
         {
             let gid_ac = game.id.clone();
@@ -1282,6 +1419,14 @@ impl YoruApp {
                 self.running_ids.insert(game.id.clone());
                 self.sfx(audio_sfx::SfxKind::Launch);
                 self.toast(format!("Запуск {}...", game.title));
+
+                if target.runner_type == "bnet" {
+                    self.bnet_autologin.arm_for_launch(
+                        self.settings.bnet_autologin_enabled,
+                        self.settings.bnet_autologin_delay_sec,
+                        self.settings.bnet_autologin_password_only,
+                    );
+                }
 
                 // Open standalone compact 420x216 floating launch splash window on niri
                 let sp_game = game.clone();
@@ -2352,9 +2497,10 @@ impl YoruApp {
         let f_anim = self.filters_anim_t;
         let smart_panel = if f_anim > 0.01 {
             let sf = &self.smart_filter;
-            let runner_opts: [(Option<&str>, &str); 5] = [
+            let runner_opts: [(Option<&str>, &str); 6] = [
                 (None, "Все"),
                 (Some("steam"), "Steam"),
+                (Some("bnet"), "Battle.net"),
                 (Some("umu"), "Proton (umu)"),
                 (Some("native"), "Native"),
                 (Some("prism"), "Minecraft"),
@@ -3189,6 +3335,75 @@ impl YoruApp {
             .flex()
             .flex_col()
             .gap_6();
+
+        // 1.5 Multi-source switcher when a game has 2+ launch targets (e.g. Steam + Battle.net)
+        if !is_mc && game.targets.len() > 1 {
+            let active_tid = active_target.as_ref().map(|tg| tg.id.as_str()).unwrap_or("");
+            let mut switcher = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .mr_1()
+                        .child("Источник запуска:"),
+                );
+            for tgt in &game.targets {
+                let is_cur = tgt.id == active_tid;
+                let gid_sw = game.id.clone();
+                let tid_sw = tgt.id.clone();
+                let tgt_label = if tgt.runner_type == "steam" {
+                    "Steam".to_string()
+                } else {
+                    tgt.label.clone()
+                };
+                let badge_suffix = if tgt.is_installed { "" } else { " • не уст." };
+                switcher = switcher.child(
+                    div()
+                        .id(SharedString::from(format!("tgt-sw-{}", tgt.id)))
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_xl()
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            t.primary_alpha(0.24)
+                        } else {
+                            gpui::Hsla::from(glass_pill_bg)
+                        })
+                        .border_1()
+                        .border_color(if is_cur { t.primary } else { t.border_subtle })
+                        .hover(|s| s.border_color(t.primary))
+                        .text_xs()
+                        .font_weight(if is_cur {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(if is_cur { t.text_primary } else { t.text_secondary })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.db.set_default_target(&gid_sw, &tid_sw);
+                            this.refresh_data();
+                            this.sfx(audio_sfx::SfxKind::Click);
+                            cx.notify();
+                        }))
+                        .child(format!("{tgt_label}{badge_suffix}")),
+                );
+            }
+            body = body.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .rounded_2xl()
+                    .bg(glass_panel_bg)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .child(switcher),
+            );
+        }
 
         // 2. 4-Card Meta Strip with Lucide icons in rounded white/5 boxes (exact v0.2.5)
         body = body.child(
@@ -4041,6 +4256,244 @@ impl YoruApp {
                                     .child("Настроить")
                             }),
                     );
+
+                if active_target.runner_type == "bnet" {
+                    let bnet_prod = active_target
+                        .env_vars
+                        .get("YORU_BNET_PRODUCT")
+                        .cloned()
+                        .unwrap_or_else(|| "pro".to_string());
+                    let bnet_reg = active_target
+                        .env_vars
+                        .get("YORU_BNET_REGION")
+                        .cloned()
+                        .unwrap_or_else(|| self.settings.bnet_region.clone());
+                    let bnet_dir = active_target
+                        .install_dir
+                        .clone()
+                        .unwrap_or_default();
+                    let chk = self.bnet_update_checks.get(&bnet_prod).cloned();
+                    let predownload_ver = chk
+                        .as_ref()
+                        .filter(|c| c.predownload_available)
+                        .and_then(|c| c.predownload_version.clone());
+                    let status_text = match &chk {
+                        Some(c) if c.local_version.is_none() => {
+                            format!("Ribbit ({}): v{} • Готово к установке", c.region.to_uppercase(), c.remote_version)
+                        }
+                        Some(c) if c.update_available => {
+                            format!(
+                                "Доступно обновление: {} → {}",
+                                c.local_version.as_deref().unwrap_or("?"),
+                                c.remote_version
+                            )
+                        }
+                        Some(c) if c.predownload_available => {
+                            format!(
+                                "Актуально: v{} • Предзагрузка v{}",
+                                c.remote_version,
+                                c.predownload_version.as_deref().unwrap_or("?")
+                            )
+                        }
+                        Some(c) => format!("Актуальная версия: v{}", c.remote_version),
+                        None => format!("Продукт: {} • Регион: {}", bnet_prod, bnet_reg.to_uppercase()),
+                    };
+                    let prod_c = bnet_prod.clone();
+                    let reg_c = bnet_reg.clone();
+                    let dir_c = bnet_dir.clone();
+                    let prod_dl = bnet_prod.clone();
+                    let reg_dl = bnet_reg.clone();
+                    let dir_dl = bnet_dir.clone();
+                    let loc_dl = active_target
+                        .env_vars
+                        .get("YORU_BNET_LOCALE")
+                        .cloned()
+                        .unwrap_or_else(|| self.settings.bnet_locale.clone());
+                    let prod_pre = bnet_prod.clone();
+                    let reg_pre = bnet_reg.clone();
+                    let dir_pre = bnet_dir.clone();
+                    let loc_pre = loc_dl.clone();
+                    let game_title_bnet = game.title.clone();
+                    let game_steam_bnet = game.steam_app_id.clone();
+                    let is_bnet_inst = active_target.is_installed;
+                    target_card = target_card.child(
+                        div()
+                            .p_3()
+                            .rounded_xl()
+                            .bg(rgba(0x00aeff14))
+                            .border_1()
+                            .border_color(rgba(0x00aeff44))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x7dd3fc))
+                                    .child(status_text),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-bnet-install-update")
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(t.primary)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.on_primary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !is_bnet_inst {
+                                                    let approx = yoru_core::bnet::find_product(&prod_dl)
+                                                        .map(|p| p.approx_size_gb)
+                                                        .unwrap_or(30.0);
+                                                    this.disks_info = disks::list_library_disks(&this.settings.library_disks);
+                                                    this.open_modal(ActiveModal::BnetInstall(BnetInstallForm {
+                                                        product: prod_dl.clone(),
+                                                        title: game_title_bnet.clone(),
+                                                        steam_app_id: game_steam_bnet.clone(),
+                                                        region: reg_dl.clone(),
+                                                        locale: loc_dl.clone(),
+                                                        disk_root: this.settings.bnet_install_dir.clone(),
+                                                        approx_size_gb: approx,
+                                                    }));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let target_dir = if dir_dl.trim().is_empty() {
+                                                    std::path::PathBuf::from(&this.settings.bnet_install_dir)
+                                                        .join(&prod_dl)
+                                                        .to_string_lossy()
+                                                        .to_string()
+                                                } else {
+                                                    dir_dl.clone()
+                                                };
+                                                match this.bnet_dl.start_install_or_update(
+                                                    prod_dl.clone(),
+                                                    reg_dl.clone(),
+                                                    loc_dl.clone(),
+                                                    target_dir,
+                                                    this.db.clone(),
+                                                    this.events.clone(),
+                                                ) {
+                                                    Ok(()) => {
+                                                        this.section = NavSection::Downloads;
+                                                        this.dl_tab = "queue";
+                                                        this.trigger_page_transition();
+                                                        this.toast("Запущено обновление Battle.net (TACT/CASC)...");
+                                                    }
+                                                    Err(e) => this.toast(e),
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if is_bnet_inst {
+                                                "Обновить / Проверить"
+                                            } else {
+                                                "Установить..."
+                                            }),
+                                    )
+                                    .when_some(predownload_ver, |el, pv| {
+                                        let pv_t = pv.clone();
+                                        el.child(
+                                            div()
+                                                .id("btn-bnet-predownload")
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_lg()
+                                                .cursor_pointer()
+                                                .bg(rgba(0x00aeff33))
+                                                .border_1()
+                                                .border_color(rgba(0x38bdf899))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(0xbae6fd))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match this.bnet_dl.start_predownload(
+                                                        prod_pre.clone(),
+                                                        reg_pre.clone(),
+                                                        loc_pre.clone(),
+                                                        dir_pre.clone(),
+                                                        this.db.clone(),
+                                                        this.events.clone(),
+                                                    ) {
+                                                        Ok(()) => {
+                                                            this.section = NavSection::Downloads;
+                                                            this.dl_tab = "queue";
+                                                            this.trigger_page_transition();
+                                                            this.toast(format!("Предзагрузка v{pv_t} запущена!"));
+                                                        }
+                                                        Err(e) => this.toast(e),
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(format!("Предзагр. v{pv}")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("btn-bnet-check-update")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(rgba(0x00aeff26))
+                                            .border_1()
+                                            .border_color(rgba(0x00aeff55))
+                                            .hover(|s| s.bg(rgba(0x00aeff3a)))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let prod_q = prod_c.clone();
+                                                let reg_q = reg_c.clone();
+                                                let dir_q = dir_c.clone();
+                                                this.toast(format!("Проверяю Ribbit для {prod_q} ({reg_q})..."));
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = tokio::runtime::Builder::new_current_thread()
+                                                        .enable_all()
+                                                        .build()
+                                                        .map_err(|e| e.to_string())
+                                                        .and_then(|rt| {
+                                                            rt.block_on(yoru_core::bnet::check_game_update(
+                                                                std::path::Path::new(&dir_q),
+                                                                &prod_q,
+                                                                &reg_q,
+                                                            ))
+                                                        });
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        match res {
+                                                            Ok(info) => {
+                                                                app.toast(format!(
+                                                                    "Battle.net {}: актуальный билд v{}",
+                                                                    info.product, info.remote_version
+                                                                ));
+                                                                app.bnet_update_checks
+                                                                    .insert(info.product.clone(), info);
+                                                            }
+                                                            Err(e) => app.toast(format!("Ошибка Ribbit: {e}")),
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                                cx.notify();
+                                            }))
+                                            .child("Ribbit"),
+                                    ),
+                            ),
+                    );
+                }
 
                 if let Some(ref dir) = active_target.install_dir {
                     let tgt_dir = active_target.clone();
@@ -4936,10 +5389,16 @@ impl YoruApp {
             .as_ref()
             .map(|s| s.downloads.as_slice())
             .unwrap_or(&[]);
+        let bnet_jobs = self.bnet_dl.list_jobs();
+        let bnet_active = bnet_jobs
+            .iter()
+            .filter(|j| j.status == "preparing" || j.status == "downloading")
+            .count();
         let active_count = all_tasks
             .iter()
             .filter(|d| d.status == "active" || d.status == "waiting")
-            .count();
+            .count()
+            + bnet_active;
 
         let dl_tabs: [(&str, &str, &str, f32); 2] = [
             ("queue", "Очередь", "icons/download.svg", 122.0),
@@ -5102,7 +5561,177 @@ impl YoruApp {
             let down_spd: u64 = all_tasks.iter().map(|d| d.download_speed).sum();
             let up_spd: u64 = all_tasks.iter().map(|d| d.upload_speed).sum();
 
-            if all_tasks.is_empty() {
+            // Render active/completed Battle.net TACT/CASC downloads first
+            for job in &bnet_jobs {
+                let pct = if job.total_bytes > 0 {
+                    (job.downloaded_bytes as f32 / job.total_bytes as f32).clamp(0.0, 1.0)
+                } else if job.status == "completed" {
+                    1.0
+                } else {
+                    0.0
+                };
+                let dl_gb = job.downloaded_bytes as f64 / 1_073_741_824.0;
+                let tot_gb = job.total_bytes as f64 / 1_073_741_824.0;
+                let spd_mb = job.speed_bps as f64 / 1_048_576.0;
+                let prod_p = job.product.clone();
+                let prod_c = job.product.clone();
+                let dir_open = job.install_dir.clone();
+                let is_paused = job.status == "paused";
+                let is_running = job.status == "downloading" || job.status == "preparing";
+
+                content = content.child(
+                    div()
+                        .p_5()
+                        .rounded_2xl()
+                        .bg(t.surface_container)
+                        .border_1()
+                        .border_color(rgba(0x00aeff44))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .bg(rgba(0x00aeff26))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(0x7dd3fc))
+                                                .child("Battle.net"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child(if job.version.is_empty() {
+                                                    job.title.clone()
+                                                } else {
+                                                    format!("{}  •  v{}", job.title, job.version)
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(is_running || is_paused, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!("bnet-pr-{}", job.product)))
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(glass_pill_bg)
+                                                    .border_1()
+                                                    .border_color(t.border_subtle)
+                                                    .hover(|s| s.border_color(t.primary))
+                                                    .text_xs()
+                                                    .text_color(t.text_primary)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if is_paused {
+                                                            this.bnet_dl.resume(&prod_p);
+                                                        } else {
+                                                            this.bnet_dl.pause(&prod_p);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if is_paused { "Продолжить" } else { "Пауза" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("bnet-cn-{}", job.product)))
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(t.error_alpha(0.18))
+                                                    .border_1()
+                                                    .border_color(t.error_alpha(0.4))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xfca5a5))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.bnet_dl.cancel(&prod_c);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Отмена"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("bnet-dir-{}", job.product)))
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_xl()
+                                                .cursor_pointer()
+                                                .bg(glass_pill_bg)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .hover(|s| s.border_color(t.primary))
+                                                .text_xs()
+                                                .text_color(t.text_primary)
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = std::process::Command::new("xdg-open")
+                                                        .arg(&dir_open)
+                                                        .spawn();
+                                                }))
+                                                .child("Папка"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(rgba(0xffffff14))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(pct))
+                                        .rounded_full()
+                                        .bg(rgb(0x38bdf8)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .child(job.phase.clone())
+                                .child(if job.total_bytes > 0 {
+                                    format!(
+                                        "{:.2} / {:.2} ГБ  •  {:.1}%  •  {:.1} МБ/с",
+                                        dl_gb,
+                                        tot_gb,
+                                        pct * 100.0,
+                                        spd_mb
+                                    )
+                                } else {
+                                    format!("{:.0}%", pct * 100.0)
+                                }),
+                        ),
+                );
+            }
+
+            if all_tasks.is_empty() && bnet_jobs.is_empty() {
                 content = content.child(
                     div()
                         .p_10()
@@ -5505,79 +6134,78 @@ impl YoruApp {
                 }
             }
         } else {
-            // Tab 2: Catalog Search (zero technical jargon)
-            if self.dl_sources.is_empty() {
-                content = content.child(
-                    div()
-                        .p_10()
-                        .rounded_2xl()
-                        .bg(t.surface_container)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(t.text_primary)
-                                .child("Каталоги не подключены"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(t.text_secondary)
-                                .child("Добавь источники каталогов в Настройках, чтобы искать и скачивать игры прямо отсюда"),
-                        )
-                        .child(
-                            div()
-                                .id("dl-go-settings")
-                                .mt_2()
-                                .px_4()
-                                .py_2()
-                                .rounded_xl()
-                                .cursor_pointer()
-                                .bg(t.primary)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(t.on_primary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.section = NavSection::Settings;
-                                    this.trigger_page_transition();
-                                    cx.notify();
-                                }))
-                                .child("Открыть настройки"),
-                        ),
-                );
-            } else {
-                let mut search_card = div()
-                    .p_5()
-                    .rounded_2xl()
-                    .bg(t.surface_container)
-                    .border_1()
-                    .border_color(t.border_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(ui::text_input(
-                        t,
-                        "dl-fts-input",
-                        &self.dl_query,
-                        "Поиск игр в каталогах...",
-                        self.dl_search_focused,
-                        false,
-                        Some("icons/search.svg"),
-                        cx.listener(|this, _, window, cx| {
-                            this.dl_search_focused = true;
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }),
-                    ));
+            // Tab 2: Catalog Search (built-in Battle.net catalog + custom JSON sources)
+            let is_bnet_cat = self.dl_source_filter.as_deref() == Some("Battle.net")
+                || (self.dl_source_filter.is_none() && self.dl_sources.is_empty());
 
-                if self.dl_sources.len() > 1 {
-                    let mut src_row = div().flex().flex_wrap().gap_1p5();
+            let mut search_card = div()
+                .p_5()
+                .rounded_2xl()
+                .bg(t.surface_container)
+                .border_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(ui::text_input(
+                    t,
+                    "dl-fts-input",
+                    &self.dl_query,
+                    if is_bnet_cat {
+                        "Поиск игр Battle.net..."
+                    } else {
+                        "Поиск игр в каталогах..."
+                    },
+                    self.dl_search_focused,
+                    false,
+                    Some("icons/search.svg"),
+                    cx.listener(|this, _, window, cx| {
+                        this.dl_search_focused = true;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                ));
+
+            // Source selector chips: built-in Battle.net + custom JSON sources
+            {
+                let mut src_row = div().flex().flex_wrap().items_center().gap_1p5();
+                src_row = src_row.child(
+                    div()
+                        .id("dl-src-bnet")
+                        .px_3()
+                        .py_1()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(if is_bnet_cat {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .bg(if is_bnet_cat {
+                            rgba(0x00aeff30)
+                        } else {
+                            rgba(0x00000040)
+                        })
+                        .border_1()
+                        .border_color(if is_bnet_cat {
+                            rgba(0x38bdf8aa)
+                        } else {
+                            rgba(0xffffff18)
+                        })
+                        .text_color(if is_bnet_cat {
+                            rgb(0xbae6fd).into()
+                        } else {
+                            t.text_primary
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dl_source_filter = Some("Battle.net".to_string());
+                            cx.notify();
+                        }))
+                        .child("Battle.net"),
+                );
+
+                if !self.dl_sources.is_empty() {
                     let all_active = self.dl_source_filter.is_none();
                     src_row = src_row.child(
                         div()
@@ -5635,9 +6263,232 @@ impl YoruApp {
                                 .child(s.name.clone()),
                         );
                     }
-                    search_card = search_card.child(src_row);
                 }
 
+                if is_bnet_cat {
+                    let reg_fetch = self.settings.bnet_region.clone();
+                    src_row = src_row.child(
+                        div()
+                            .id("dl-bnet-ribbit-btn")
+                            .ml_auto()
+                            .px_3()
+                            .py_1()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(rgba(0x00aeff22))
+                            .border_1()
+                            .border_color(rgba(0x00aeff55))
+                            .hover(|s| s.bg(rgba(0x00aeff36)))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xbae6fd))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.bnet_loading {
+                                    return;
+                                }
+                                this.bnet_loading = true;
+                                let reg = reg_fetch.clone();
+                                this.toast(format!("Запрашиваю Ribbit ({})...", reg.to_uppercase()));
+                                cx.spawn(async move |this, cx| {
+                                    let fetched = tokio::runtime::Builder::new_current_thread()
+                                        .enable_all()
+                                        .build()
+                                        .map(|rt| {
+                                            rt.block_on(async {
+                                                let mut out = HashMap::new();
+                                                for prod in yoru_core::bnet::BNET_CATALOG {
+                                                    if let Ok(st) = yoru_core::bnet::fetch_product_status(&reg, prod.code).await {
+                                                        out.insert(prod.code.to_string(), st);
+                                                    }
+                                                }
+                                                out
+                                            })
+                                        })
+                                        .unwrap_or_default();
+                                    let _ = this.update(cx, |app, cx| {
+                                        let n = fetched.len();
+                                        app.bnet_live_versions = fetched;
+                                        app.bnet_loading = false;
+                                        app.toast(format!("Ribbit: получено версий для {n} игр"));
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            }))
+                            .child(if self.bnet_loading {
+                                "Загрузка Ribbit..."
+                            } else {
+                                "Проверить версии"
+                            }),
+                    );
+                }
+
+                search_card = search_card.child(src_row);
+            }
+
+            if is_bnet_cat {
+                let q = self.dl_query.trim().to_ascii_lowercase();
+                let bnet_region = self.settings.bnet_region.clone();
+                let bnet_locale = self.settings.bnet_locale.clone();
+                let bnet_install_root = self.settings.bnet_install_dir.clone();
+
+                for prod in yoru_core::bnet::BNET_CATALOG {
+                    if !q.is_empty()
+                        && !prod.title.to_ascii_lowercase().contains(&q)
+                        && !prod.code.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    let live = self.bnet_live_versions.get(prod.code);
+                    let existing_match = self.games.iter().find(|g| {
+                        (prod.steam_app_id.is_some()
+                            && g.steam_app_id.as_deref() == prod.steam_app_id)
+                            || g.title.eq_ignore_ascii_case(prod.title)
+                    });
+                    let already_bnet = existing_match
+                        .map(|g| g.targets.iter().any(|tg| tg.runner_type == "bnet"))
+                        .unwrap_or(false);
+                    let will_merge_steam = existing_match.is_some() && !already_bnet;
+
+                    let ver_str = match live {
+                        Some(st) => format!(
+                            "v{} • ~{:.0} ГБ",
+                            st.version.versions_name, prod.approx_size_gb
+                        ),
+                        None => format!("~{:.0} ГБ • {}", prod.approx_size_gb, prod.branch),
+                    };
+
+                    let reg_c = bnet_region.clone();
+                    let loc_c = bnet_locale.clone();
+                    let root_c = bnet_install_root.clone();
+                    let existing_gid = existing_match.map(|g| g.id.clone());
+
+                    search_card = search_card.child(
+                        div()
+                            .p_3p5()
+                            .rounded_xl()
+                            .bg(rgba(0x00000040))
+                            .border_1()
+                            .border_color(if prod.code == "pro" {
+                                rgba(0x00aeff44)
+                            } else {
+                                rgba(0xffffff12)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(prod.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_md()
+                                                    .bg(rgba(0x00aeff22))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x7dd3fc))
+                                                    .child(ver_str),
+                                            )
+                                            .when(will_merge_steam, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_md()
+                                                        .bg(t.primary_alpha(0.22))
+                                                        .text_xs()
+                                                        .text_color(t.primary)
+                                                        .child("Склеится со Steam"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .truncate()
+                                            .child(prod.compat_note),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("dl-bnet-inst-{}", prod.code)))
+                                            .px_3p5()
+                                            .py_1p5()
+                                            .rounded_xl()
+                                            .cursor_pointer()
+                                            .bg(t.primary)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.on_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.disks_info = disks::list_library_disks(&this.settings.library_disks);
+                                                this.open_modal(ActiveModal::BnetInstall(BnetInstallForm {
+                                                    product: prod.code.to_string(),
+                                                    title: prod.title.to_string(),
+                                                    steam_app_id: prod.steam_app_id.map(str::to_string),
+                                                    region: reg_c.clone(),
+                                                    locale: loc_c.clone(),
+                                                    disk_root: root_c.clone(),
+                                                    approx_size_gb: prod.approx_size_gb,
+                                                }));
+                                                cx.notify();
+                                            }))
+                                            .child("Установить..."),
+                                    )
+                                    .when_some(existing_gid.filter(|_| already_bnet), |el, gid| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("dl-bnet-open-{}", prod.code)))
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_xl()
+                                                .cursor_pointer()
+                                                .bg(glass_pill_bg)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .hover(|s| s.border_color(t.primary))
+                                                .text_xs()
+                                                .text_color(t.text_primary)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(g) = this.games.iter().find(|x| x.id == gid).cloned() {
+                                                        this.open_game(&g, cx);
+                                                    }
+                                                }))
+                                                .child("Открыть"),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                content = content.child(search_card);
+            } else {
                 let filtered: Vec<_> = self
                     .dl_results
                     .iter()
@@ -6891,6 +7742,333 @@ impl YoruApp {
                         ),
                 ),
 
+            ActiveModal::BnetInstall(form) => {
+                // Collect unique disk root candidates (default bnet dir + all configured library disks)
+                let mut disk_opts: Vec<(String, Option<u64>)> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for d in &self.disks_info {
+                    let candidate = std::path::PathBuf::from(&d.path)
+                        .join("Battle.net")
+                        .to_string_lossy()
+                        .to_string();
+                    if seen.insert(candidate.clone()) {
+                        disk_opts.push((candidate, Some(d.free_bytes)));
+                    }
+                }
+                if seen.insert(self.settings.bnet_install_dir.clone()) {
+                    disk_opts.insert(0, (self.settings.bnet_install_dir.clone(), None));
+                }
+
+                let final_path = std::path::PathBuf::from(&form.disk_root)
+                    .join(&form.title)
+                    .to_string_lossy()
+                    .to_string();
+
+                let mut disks_list = div().flex().flex_col().gap_1p5();
+                for (idx, (dpath, free_opt)) in disk_opts.into_iter().enumerate() {
+                    let active = form.disk_root == dpath;
+                    let dp_click = dpath.clone();
+                    let free_str = free_opt
+                        .map(|b| format!("Свободно: {:.1} ГБ", b as f64 / 1_073_741_824.0))
+                        .unwrap_or_else(|| "Папка по умолчанию".to_string());
+                    disks_list = disks_list.child(
+                        div()
+                            .id(SharedString::from(format!("bnet-disk-{idx}")))
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded_xl()
+                            .cursor_pointer()
+                            .bg(if active {
+                                t.primary_alpha(0.22)
+                            } else {
+                                rgba(0x00000040).into()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.primary
+                            } else {
+                                rgba(0xffffff18).into()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ActiveModal::BnetInstall(ref mut f)) = this.active_modal {
+                                    f.disk_root = dp_click.clone();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        svg()
+                                            .path("icons/hard-drive.svg")
+                                            .size(px(14.0))
+                                            .text_color(if active { t.primary } else { t.text_secondary }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(dpath),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(free_str),
+                            ),
+                    );
+                }
+
+                let mut reg_row = div().flex().flex_wrap().gap_1p5();
+                for (code, label) in yoru_core::bnet::BNET_REGIONS {
+                    let active = form.region == *code;
+                    let c_s = code.to_string();
+                    reg_row = reg_row.child(
+                        div()
+                            .id(SharedString::from(format!("bnet-mreg-{code}")))
+                            .px_3()
+                            .py_1()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if active {
+                                t.primary_alpha(0.24)
+                            } else {
+                                rgba(0x00000040).into()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.primary
+                            } else {
+                                rgba(0xffffff18).into()
+                            })
+                            .text_xs()
+                            .text_color(t.text_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ActiveModal::BnetInstall(ref mut f)) = this.active_modal {
+                                    f.region = c_s.clone();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(*label),
+                    );
+                }
+
+                let mut loc_row = div().flex().flex_wrap().gap_1p5();
+                for (code, label) in yoru_core::bnet::BNET_LOCALES {
+                    let active = form.locale == *code;
+                    let c_s = code.to_string();
+                    loc_row = loc_row.child(
+                        div()
+                            .id(SharedString::from(format!("bnet-mloc-{code}")))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if active {
+                                t.primary_alpha(0.24)
+                            } else {
+                                rgba(0x00000040).into()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.primary
+                            } else {
+                                rgba(0xffffff18).into()
+                            })
+                            .text_xs()
+                            .text_color(t.text_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ActiveModal::BnetInstall(ref mut f)) = this.active_modal {
+                                    f.locale = c_s.clone();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(*label),
+                    );
+                }
+
+                let f_submit = form.clone();
+                div()
+                    .w(px(540.0))
+                    .p_6()
+                    .rounded_2xl()
+                    .bg(rgb(0x141724))
+                    .border_1()
+                    .border_color(rgba(0x00aeff55))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgba(0x00aeff26))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x7dd3fc))
+                                            .child("Battle.net"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text_primary)
+                                            .child(format!("Установка {}", form.title)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(format!("~{:.0} ГБ", form.approx_size_gb)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_secondary)
+                                    .child("Выберите диск / папку установки"),
+                            )
+                            .child(disks_list),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_secondary)
+                                    .child("Регион"),
+                            )
+                            .child(reg_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_secondary)
+                                    .child("Язык"),
+                            )
+                            .child(loc_row),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
+                            .bg(rgba(0x00000038))
+                            .border_1()
+                            .border_color(rgba(0xffffff12))
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(format!("Путь: {final_path}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("bnet-inst-cancel")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(rgba(0xffffff10))
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_modal();
+                                        cx.notify();
+                                    }))
+                                    .child("Отмена"),
+                            )
+                            .child(
+                                div()
+                                    .id("bnet-inst-go")
+                                    .px_5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(t.primary)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.on_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let dir = std::path::PathBuf::from(&f_submit.disk_root)
+                                            .join(&f_submit.title)
+                                            .to_string_lossy()
+                                            .to_string();
+                                        let _ = this.db.add_or_merge_bnet_target(
+                                            &f_submit.product,
+                                            &f_submit.region,
+                                            &f_submit.locale,
+                                            &f_submit.title,
+                                            f_submit.steam_app_id.as_deref(),
+                                            &dir,
+                                            None,
+                                            false,
+                                        );
+                                        this.refresh_data();
+                                        this.close_modal();
+                                        match this.bnet_dl.start_install_or_update(
+                                            f_submit.product.clone(),
+                                            f_submit.region.clone(),
+                                            f_submit.locale.clone(),
+                                            dir,
+                                            this.db.clone(),
+                                            this.events.clone(),
+                                        ) {
+                                            Ok(()) => {
+                                                this.section = NavSection::Downloads;
+                                                this.dl_tab = "queue";
+                                                this.trigger_page_transition();
+                                                this.toast(format!("Установка {} запущена!", f_submit.title));
+                                            }
+                                            Err(e) => this.toast(e),
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Начать установку"),
+                            ),
+                    )
+            }
+
             ActiveModal::ConfirmDeleteCollection { id, name } => div()
                 .w(px(400.0))
                 .p_6()
@@ -7293,9 +8471,10 @@ impl YoruApp {
                         let pr_t = self.add_proton_t.clamp(0.0, 1.0);
                         el.child(
                             div()
-                                .max_h(px(195.0 * pr_t))
+                                .when(pr_t < 0.995, |d| {
+                                    d.max_h(px(280.0 * pr_t)).overflow_hidden()
+                                })
                                 .opacity(pr_t)
-                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .gap_3p5()
@@ -9121,8 +10300,19 @@ fn runner_badge_label(g: &Game) -> &'static str {
     if g.id == "prism-minecraft" {
         return "Prism";
     }
-    match g.targets.first().map(|t| t.runner_type.as_str()) {
+    let has_steam = g.targets.iter().any(|t| t.runner_type == "steam");
+    let has_bnet = g.targets.iter().any(|t| t.runner_type == "bnet");
+    if has_steam && has_bnet {
+        return "Steam · B.net";
+    }
+    let active = g
+        .default_target_id
+        .as_deref()
+        .and_then(|tid| g.targets.iter().find(|t| t.id == tid))
+        .or_else(|| g.targets.first());
+    match active.map(|t| t.runner_type.as_str()) {
         Some("steam") => "Steam",
+        Some("bnet") => "Battle.net",
         Some("umu") => "Proton",
         Some("prism") => "Prism",
         Some("native") => "Linux",
@@ -9280,6 +10470,21 @@ fn acquire_single_instance() -> Option<std::os::unix::net::UnixListener> {
 }
 
 fn main() {
+    // One-shot CLI hotkey trigger: `yoru --bnet-autologin` (e.g. bound in niri config.kdl)
+    if std::env::args().any(|a| a == "--bnet-autologin") {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let sock_path = std::env::var("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("yoru.sock");
+        if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+            let _ = stream.write_all(b"BNET_LOGIN\n");
+            let _ = stream.flush();
+        }
+        return;
+    }
+
     let Some(instance_listener) = acquire_single_instance() else {
         return;
     };
@@ -9287,9 +10492,16 @@ fn main() {
     let (tray_tx, tray_rx) = std::sync::mpsc::channel::<tray::TrayCommand>();
     let sock_tx = tray_tx.clone();
     std::thread::spawn(move || {
-        for conn in instance_listener.incoming().flatten() {
-            drop(conn);
-            let _ = sock_tx.send(tray::TrayCommand::Show);
+        use std::io::Read;
+        for mut conn in instance_listener.incoming().flatten() {
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let msg = String::from_utf8_lossy(&buf[..n]);
+            if msg.trim().starts_with("BNET_LOGIN") {
+                let _ = sock_tx.send(tray::TrayCommand::BnetAutoLogin);
+            } else {
+                let _ = sock_tx.send(tray::TrayCommand::Show);
+            }
         }
     });
 
@@ -9298,6 +10510,7 @@ fn main() {
     let discord = Arc::new(DiscordRpc::default());
     let audio_viz = Arc::new(AudioVizManager::default());
     let events = EventBus::default();
+    let bnet_autologin = yoru_core::bnet::BnetAutoLoginGuard::default();
 
     // Native Wayland StatusNotifierItem tray (left-click focus/reopen, right-click recent 5 games + Quit)
     tray::spawn_wayland_tray(tray_tx, db.clone());
@@ -9324,6 +10537,7 @@ fn main() {
                 let discord = discord.clone();
                 let audio_viz = audio_viz.clone();
                 let events = events.clone();
+                let bnet_autologin = bnet_autologin.clone();
                 move |cx: &mut App| {
                     let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
                     let db_c = db.clone();
@@ -9331,6 +10545,7 @@ fn main() {
                     let discord_c = discord.clone();
                     let audio_c = audio_viz.clone();
                     let events_c = events.clone();
+                    let bnet_al_c = bnet_autologin.clone();
                     cx.open_window(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -9341,7 +10556,15 @@ fn main() {
                         },
                         move |_, cx| {
                             cx.new(|cx| {
-                                YoruApp::new(db_c, tracker_c, discord_c, audio_c, events_c, cx)
+                                YoruApp::new(
+                                    db_c,
+                                    tracker_c,
+                                    discord_c,
+                                    audio_c,
+                                    events_c,
+                                    bnet_al_c,
+                                    cx,
+                                )
                             })
                         },
                     )
@@ -9356,6 +10579,7 @@ fn main() {
             let tracker_tray = tracker.clone();
             let discord_tray = discord.clone();
             let events_tray = events.clone();
+            let bnet_al_tray = bnet_autologin.clone();
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor()
@@ -9391,6 +10615,16 @@ fn main() {
                                         );
                                     }
                                 }
+                            }
+                            tray::TrayCommand::BnetAutoLogin => {
+                                let guard = bnet_al_tray.clone();
+                                let pass_only = db_tray
+                                    .get_settings()
+                                    .map(|s| s.bnet_autologin_password_only)
+                                    .unwrap_or(false);
+                                std::thread::spawn(move || {
+                                    let _ = guard.trigger_oneshot(pass_only);
+                                });
                             }
                             tray::TrayCommand::Quit => {
                                 let _ = cx.update(|cx| cx.quit());

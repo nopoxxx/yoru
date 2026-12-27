@@ -293,6 +293,274 @@ impl YoruApp {
                                         }),
                                     )),
                             ),
+                    )
+                    .child(
+                        div()
+                            .p_5()
+                            .rounded_2xl()
+                            .bg(t.surface_container)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child("Автоуправление шейдерами"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .child("Изолированный кэш шейдеров на каждую игру (Mesa/RADV, NVIDIA, DXVK, VKD3D) без переполнения и статтеров."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .bg(if self.settings.auto_shader_cache_enabled {
+                                                rgba(0x22c55e22)
+                                            } else {
+                                                rgba(0xffffff10)
+                                            })
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if self.settings.auto_shader_cache_enabled {
+                                                rgba(0x86efacff)
+                                            } else {
+                                                rgba(0x94a3b8ff)
+                                            })
+                                            .child(if self.settings.auto_shader_cache_enabled {
+                                                "Включено"
+                                            } else {
+                                                "Выключено"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(ui::checkbox_row(
+                                        t,
+                                        "set-sh-auto",
+                                        "Включить автоуправление шейдерами при запуске игр",
+                                        self.settings.auto_shader_cache_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.auto_shader_cache_enabled =
+                                                !this.settings.auto_shader_cache_enabled;
+                                            let _ = this.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(ui::checkbox_row(
+                                        t,
+                                        "set-sh-mesa",
+                                        "Mesa / RADV / NVIDIA (MESA_SHADER_CACHE_DIR, __GL_SHADER_DISK_CACHE_PATH)",
+                                        self.settings.shader_cache_include_mesa,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.shader_cache_include_mesa =
+                                                !this.settings.shader_cache_include_mesa;
+                                            let _ = this.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(ui::checkbox_row(
+                                        t,
+                                        "set-sh-dxvk",
+                                        "DXVK / VKD3D-Proton (DXVK_STATE_CACHE_PATH, VKD3D_SHADER_CACHE_PATH)",
+                                        self.settings.shader_cache_include_dxvk_vkd3d,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.shader_cache_include_dxvk_vkd3d =
+                                                !this.settings.shader_cache_include_dxvk_vkd3d;
+                                            let _ = this.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(ui::checkbox_row(
+                                        t,
+                                        "set-sh-steam",
+                                        "Применять к играм Steam при запуске через Yoru",
+                                        self.settings.shader_cache_apply_steam,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.shader_cache_apply_steam =
+                                                !this.settings.shader_cache_apply_steam;
+                                            let _ = this.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child("Лимит кэша на игру (MESA_SHADER_CACHE_MAX_SIZE)"),
+                                    )
+                                    .child({
+                                        let mut row = div().flex().flex_wrap().gap_1p5();
+                                        for (val, lbl) in [
+                                            ("2G", "2 ГБ"),
+                                            ("4G", "4 ГБ"),
+                                            ("8G", "8 ГБ"),
+                                            ("10G", "10 ГБ"),
+                                            ("16G", "16 ГБ"),
+                                            ("unlimited", "Без лимита"),
+                                        ] {
+                                            let active = self.settings.shader_cache_max_size.eq_ignore_ascii_case(val);
+                                            let vs = val.to_string();
+                                            row = row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("set-sh-sz-{val}")))
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .cursor_pointer()
+                                                    .bg(if active {
+                                                        t.primary_alpha(0.24)
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(0x00000040))
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        t.primary
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(0xffffff1a))
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(t.text_primary)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.settings.shader_cache_max_size = vs.clone();
+                                                        let _ = this.db.save_settings(&this.settings);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lbl),
+                                            );
+                                        }
+                                        row
+                                    }),
+                            )
+                            .child(ui::labeled_input(
+                                t,
+                                "set-sh-dir",
+                                "Корневая папка кэша шейдеров",
+                                &self.settings.shader_cache_dir,
+                                "~/.cache/yoru/shaders",
+                                self.settings_focus == Some(13),
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_focus = Some(13);
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(rgba(0xffffff12))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child("Для работающего в фоне Steam переменные прописываются в LaunchOptions (localconfig.vdf)."),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("set-sh-steam-apply")
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(t.primary)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(t.on_primary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        match yoru_core::prefix_tools::sync_steam_shader_launch_options(
+                                                            &this.db,
+                                                            &this.settings,
+                                                            true,
+                                                        ) {
+                                                            Ok((n, running)) => {
+                                                                if running {
+                                                                    this.toast(format!(
+                                                                        "Прописано для {n} Steam-игр (перезапусти Steam для применения!)"
+                                                                    ));
+                                                                } else {
+                                                                    this.toast(format!(
+                                                                        "Прописано в Steam LaunchOptions для {n} игр!"
+                                                                    ));
+                                                                }
+                                                            }
+                                                            Err(e) => this.toast(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Применить к Steam"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("set-sh-steam-clear")
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(rgba(0x00000040))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff1a))
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        match yoru_core::prefix_tools::sync_steam_shader_launch_options(
+                                                            &this.db,
+                                                            &this.settings,
+                                                            false,
+                                                        ) {
+                                                            Ok((n, _)) => this.toast(format!(
+                                                                "Очищены шейдер-переменные у {n} Steam-игр"
+                                                            )),
+                                                            Err(e) => this.toast(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Убрать из Steam"),
+                                            ),
+                                    ),
+                            ),
                     );
             }
 
@@ -1005,6 +1273,383 @@ impl YoruApp {
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .child(
+                        div()
+                            .p_5()
+                            .rounded_2xl()
+                            .bg(t.surface_container)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text_primary)
+                                            .child("Battle.net (Ribbit / TACT / CASC)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .bg(rgba(0x00aeff22))
+                                            .border_1()
+                                            .border_color(rgba(0x00aeff55))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgba(0x7dd3fcff))
+                                            .child("Нативный клиент"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child("Регион серверов и CDN"),
+                                    )
+                                    .child({
+                                        let mut row = div().flex().flex_wrap().gap_2();
+                                        for (code, label) in yoru_core::bnet::BNET_REGIONS {
+                                            let active = self.settings.bnet_region == *code;
+                                            let code_s = code.to_string();
+                                            row = row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("bnet-reg-{code}")))
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(if active {
+                                                        t.primary_alpha(0.24)
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(0x00000040))
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        t.primary
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(0xffffff1a))
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(t.text_primary)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.settings.bnet_region = code_s.clone();
+                                                        let _ = this.db.save_settings(&this.settings);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(*label),
+                                            );
+                                        }
+                                        row
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child("Язык игр по умолчанию"),
+                                    )
+                                    .child({
+                                        let mut row = div().flex().flex_wrap().gap_2();
+                                        for (code, label) in yoru_core::bnet::BNET_LOCALES {
+                                            let active = self.settings.bnet_locale == *code;
+                                            let code_s = code.to_string();
+                                            row = row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("bnet-loc-{code}")))
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(if active {
+                                                        t.primary_alpha(0.24)
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(0x00000040))
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        t.primary
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(0xffffff1a))
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(t.text_primary)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.settings.bnet_locale = code_s.clone();
+                                                        let _ = this.db.save_settings(&this.settings);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(*label),
+                                            );
+                                        }
+                                        row
+                                    }),
+                            )
+                            .child(ui::labeled_input(
+                                t,
+                                "set-bnet-dir",
+                                "Папка установки игр Battle.net",
+                                &self.settings.bnet_install_dir,
+                                "~/Games/Battle.net",
+                                self.settings_focus == Some(10),
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.settings_focus = Some(10);
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(rgba(0xffffff14))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child("Авто-вход (макрос с защитой фокуса niri)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_0p5()
+                                                    .rounded_lg()
+                                                    .bg(if self.bnet_has_saved_pass {
+                                                        rgba(0x22c55e22)
+                                                    } else {
+                                                        rgba(0xffffff10)
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if self.bnet_has_saved_pass {
+                                                        rgba(0x86efacff)
+                                                    } else {
+                                                        rgba(0x94a3b8ff)
+                                                    })
+                                                    .child(if self.bnet_has_saved_pass {
+                                                        "✓ Сохранено в Keyring"
+                                                    } else {
+                                                        "Пароль не задан"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_4()
+                                            .child(div().flex_1().child(ui::labeled_input(
+                                                t,
+                                                "set-bnet-email",
+                                                "Почта Battle.net (в Keyring)",
+                                                &self.bnet_email_draft,
+                                                "example@mail.com",
+                                                self.settings_focus == Some(11),
+                                                false,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.settings_focus = Some(11);
+                                                    window.focus(&this.focus_handle, cx);
+                                                    cx.notify();
+                                                }),
+                                            )))
+                                            .child(div().flex_1().child(ui::labeled_input(
+                                                t,
+                                                "set-bnet-pass",
+                                                "Пароль Battle.net (в Keyring)",
+                                                &self.bnet_pass_draft,
+                                                if self.bnet_has_saved_pass {
+                                                    "•••••••• (сохранён, введите новый для замены)"
+                                                } else {
+                                                    "Введите пароль"
+                                                },
+                                                self.settings_focus == Some(12),
+                                                masked,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.settings_focus = Some(12);
+                                                    window.focus(&this.focus_handle, cx);
+                                                    cx.notify();
+                                                }),
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("set-bnet-save-kr")
+                                                    .px_3p5()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(t.primary)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(t.on_primary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        match yoru_core::bnet::save_credentials(
+                                                            &this.bnet_email_draft,
+                                                            &this.bnet_pass_draft,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                if !this.bnet_pass_draft.is_empty() {
+                                                                    this.bnet_has_saved_pass = true;
+                                                                    this.bnet_pass_draft.clear();
+                                                                }
+                                                                this.toast("Данные Battle.net сохранены в системный Keyring");
+                                                            }
+                                                            Err(e) => this.toast(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Сохранить в Keyring"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("set-bnet-clear-kr")
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(rgba(0x00000040))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff1a))
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let _ = yoru_core::bnet::clear_credentials();
+                                                        this.bnet_email_draft.clear();
+                                                        this.bnet_pass_draft.clear();
+                                                        this.bnet_has_saved_pass = false;
+                                                        this.toast("Данные Battle.net удалены из Keyring");
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Очистить"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("set-bnet-copy-bind")
+                                                    .ml_auto()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_xl()
+                                                    .cursor_pointer()
+                                                    .bg(rgba(0x00aeff22))
+                                                    .border_1()
+                                                    .border_color(rgba(0x00aeff55))
+                                                    .text_xs()
+                                                    .text_color(rgba(0xbae6fdff))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                "Mod+Shift+L { spawn \"yoru\" \"--bnet-autologin\"; }".to_string(),
+                                                            ),
+                                                        );
+                                                        this.toast("Бинд для niri скопирован в буфер!");
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Копировать бинд niri"),
+                                            ),
+                                    )
+                                    .child(ui::checkbox_row(
+                                        t,
+                                        "set-bnet-al-en",
+                                        "Автоматически вводить логин после появления окна игры",
+                                        self.settings.bnet_autologin_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.bnet_autologin_enabled =
+                                                !this.settings.bnet_autologin_enabled;
+                                            let _ = this.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(ui::checkbox_row(
+                                        t,
+                                        "set-bnet-al-po",
+                                        "Вводить только пароль (если почта уже запомнена игрой)",
+                                        self.settings.bnet_autologin_password_only,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings.bnet_autologin_password_only =
+                                                !this.settings.bnet_autologin_password_only;
+                                            let _ = this.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .child("Задержка авто-ввода после фокуса окна"),
+                                            )
+                                            .child({
+                                                let mut drow = div().flex().gap_1p5();
+                                                for sec in [4u32, 6, 8, 12, 15] {
+                                                    let active = self.settings.bnet_autologin_delay_sec == sec;
+                                                    drow = drow.child(
+                                                        div()
+                                                            .id(SharedString::from(format!("bnet-del-{sec}")))
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded_lg()
+                                                            .cursor_pointer()
+                                                            .bg(if active {
+                                                                t.primary_alpha(0.24)
+                                                            } else {
+                                                                gpui::Hsla::from(rgba(0x00000040))
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                t.primary
+                                                            } else {
+                                                                gpui::Hsla::from(rgba(0xffffff1a))
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(t.text_primary)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.settings.bnet_autologin_delay_sec = sec;
+                                                                let _ = this.db.save_settings(&this.settings);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(format!("{sec}с")),
+                                                    );
+                                                }
+                                                drow
+                                            }),
+                                    ),
+                            ),
                     );
             }
 

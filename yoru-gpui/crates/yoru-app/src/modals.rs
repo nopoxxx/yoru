@@ -213,9 +213,21 @@ pub struct RouletteState {
 }
 
 #[derive(Debug, Clone)]
+pub struct BnetInstallForm {
+    pub product: String,
+    pub title: String,
+    pub steam_app_id: Option<String>,
+    pub region: String,
+    pub locale: String,
+    pub disk_root: String,
+    pub approx_size_gb: f32,
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveModal {
     AddGame(AddGameForm),
     GameConfig(GameConfigForm),
+    BnetInstall(BnetInstallForm),
     CreateCollection {
         name: String,
         from_smart_filter: bool,

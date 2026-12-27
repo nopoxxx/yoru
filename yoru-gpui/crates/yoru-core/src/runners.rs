@@ -50,6 +50,34 @@ impl RunningTracker {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct GameShaderDirs {
+    pub root: PathBuf,
+    pub mesa: PathBuf,
+    pub dxvk: PathBuf,
+    pub vkd3d: PathBuf,
+    pub nvidia: PathBuf,
+}
+
+pub fn resolve_game_shader_dirs(settings: &crate::models::AppSettings, game_id: &str) -> GameShaderDirs {
+    let base_root = if settings.shader_cache_dir.trim().is_empty() {
+        dirs::cache_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("yoru")
+            .join("shaders")
+    } else {
+        PathBuf::from(settings.shader_cache_dir.trim())
+    };
+    let root = base_root.join(game_id);
+    GameShaderDirs {
+        mesa: root.join("mesa"),
+        dxvk: root.join("dxvk"),
+        vkd3d: root.join("vkd3d"),
+        nvidia: root.join("nvidia"),
+        root,
+    }
+}
+
 pub fn shader_cache_dirs(game_id: &str) -> (PathBuf, PathBuf) {
     let base = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -57,6 +85,44 @@ pub fn shader_cache_dirs(game_id: &str) -> (PathBuf, PathBuf) {
         .join("shaders")
         .join(game_id);
     (base.join("dxvk"), base.join("vkd3d"))
+}
+
+/// Applies automatic per-game shader cache environment variables (`MESA_SHADER_CACHE_DIR`,
+/// `MESA_SHADER_CACHE_MAX_SIZE`, `__GL_SHADER_DISK_CACHE_PATH`, `DXVK_STATE_CACHE_PATH`,
+/// `VKD3D_SHADER_CACHE_PATH`) when enabled in Settings.
+pub fn apply_shader_env(
+    cmd: &mut Command,
+    settings: &crate::models::AppSettings,
+    game_id: &str,
+    include_dxvk: bool,
+) {
+    if !settings.auto_shader_cache_enabled {
+        return;
+    }
+    let dirs = resolve_game_shader_dirs(settings, game_id);
+    if settings.shader_cache_include_mesa {
+        let _ = std::fs::create_dir_all(&dirs.mesa);
+        let _ = std::fs::create_dir_all(&dirs.nvidia);
+        cmd.env("MESA_SHADER_CACHE_DISABLE", "false");
+        cmd.env("MESA_SHADER_CACHE_DIR", &dirs.mesa);
+        let max_sz = if settings.shader_cache_max_size.eq_ignore_ascii_case("unlimited") {
+            "100G"
+        } else if settings.shader_cache_max_size.trim().is_empty() {
+            "10G"
+        } else {
+            settings.shader_cache_max_size.trim()
+        };
+        cmd.env("MESA_SHADER_CACHE_MAX_SIZE", max_sz);
+        cmd.env("__GL_SHADER_DISK_CACHE", "1");
+        cmd.env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1");
+        cmd.env("__GL_SHADER_DISK_CACHE_PATH", &dirs.nvidia);
+    }
+    if include_dxvk && settings.shader_cache_include_dxvk_vkd3d {
+        let _ = std::fs::create_dir_all(&dirs.dxvk);
+        let _ = std::fs::create_dir_all(&dirs.vkd3d);
+        cmd.env("DXVK_STATE_CACHE_PATH", &dirs.dxvk);
+        cmd.env("VKD3D_SHADER_CACHE_PATH", &dirs.vkd3d);
+    }
 }
 
 pub fn launch_game_target(
@@ -77,7 +143,12 @@ pub fn launch_game_target(
     if settings.discord_rpc_enabled {
         let d_clone = discord.clone();
         let t_clone = game_title.clone();
-        let detail = format!("Yoru ({})", target.runner_type);
+        let runner_label = if target.runner_type == "bnet" {
+            "Battle.net"
+        } else {
+            target.runner_type.as_str()
+        };
+        let detail = format!("Yoru ({runner_label})");
         std::thread::spawn(move || d_clone.set_playing(&t_clone, &detail));
     }
 
@@ -87,8 +158,12 @@ pub fn launch_game_target(
                 .steam_app_id
                 .as_deref()
                 .ok_or_else(|| "Steam AppID отсутствует".to_string())?;
-            let child = Command::new("steam")
-                .args(["-applaunch", app_id])
+            let mut steam_cmd = Command::new("steam");
+            steam_cmd.args(["-applaunch", app_id]);
+            if settings.shader_cache_apply_steam {
+                apply_shader_env(&mut steam_cmd, &settings, &game_id, true);
+            }
+            let child = steam_cmd
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить Steam: {e}"))?;
             let pid = child.id();
@@ -130,7 +205,7 @@ pub fn launch_game_target(
             });
             Ok(pid)
         }
-        "umu" | "native" => {
+        "umu" | "bnet" | "native" => {
             let exe = target
                 .exe_path
                 .as_deref()
@@ -170,23 +245,33 @@ pub fn launch_game_target(
                 argv.push("--".into());
             }
 
-            if target.runner_type == "umu" {
+            let is_wine = target.runner_type == "umu" || target.runner_type == "bnet";
+            if is_wine {
                 argv.push(if has_binary("umu-run") { "umu-run" } else { "wine" }.to_string());
             }
             argv.push(exe.to_string());
+            if target.runner_type == "bnet" {
+                if let Some(prod_code) = target.env_vars.get("YORU_BNET_PRODUCT") {
+                    if let Some(prod) = crate::bnet::find_product(prod_code) {
+                        for arg in prod.launch_args {
+                            argv.push((*arg).to_string());
+                        }
+                    }
+                }
+            }
 
             let mut cmd = Command::new(&argv[0]);
             if argv.len() > 1 {
                 cmd.args(&argv[1..]);
             }
-            if let Some(dir) = target
-                .install_dir
-                .as_deref()
-                .or_else(|| Path::new(exe).parent().and_then(|p| p.to_str()))
+            if let Some(dir) = Path::new(exe)
+                .parent()
+                .and_then(|p| p.to_str())
+                .or(target.install_dir.as_deref())
             {
                 cmd.current_dir(dir);
             }
-            if target.runner_type == "umu" {
+            if is_wine {
                 if let Some(ref prefix) = target.wine_prefix {
                     let _ = std::fs::create_dir_all(prefix);
                     cmd.env("WINEPREFIX", prefix);
@@ -207,12 +292,8 @@ pub fn launch_game_target(
                         .collect();
                     cmd.env("WINEDLLOVERRIDES", ov.join(";"));
                 }
-                let (dxvk, vkd3d) = shader_cache_dirs(&game_id);
-                let _ = std::fs::create_dir_all(&dxvk);
-                let _ = std::fs::create_dir_all(&vkd3d);
-                cmd.env("DXVK_STATE_CACHE_PATH", &dxvk);
-                cmd.env("VKD3D_SHADER_CACHE_PATH", &vkd3d);
             }
+            apply_shader_env(&mut cmd, &settings, &game_id, is_wine);
             for (k, v) in &target.env_vars {
                 cmd.env(k, v);
             }

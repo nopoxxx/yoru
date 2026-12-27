@@ -1,6 +1,7 @@
 pub mod art_cache;
 pub mod audio_viz;
 pub mod backups;
+pub mod bnet;
 pub mod db;
 pub mod discord_rpc;
 pub mod disks;

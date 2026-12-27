@@ -6875,7 +6875,10 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "dirs",
+ "flate2",
+ "hex",
  "image",
+ "md-5",
  "notify",
  "reqwest",
  "rusqlite",

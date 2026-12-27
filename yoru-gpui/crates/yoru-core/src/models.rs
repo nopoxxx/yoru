@@ -289,6 +289,62 @@ pub struct AppSettings {
     pub dvd_screensaver_enabled: bool,
     #[serde(default = "default_dvd_idle_minutes")]
     pub dvd_idle_minutes: u32,
+    #[serde(default = "default_bnet_region")]
+    pub bnet_region: String,
+    #[serde(default = "default_bnet_locale")]
+    pub bnet_locale: String,
+    #[serde(default = "default_bnet_install_dir")]
+    pub bnet_install_dir: String,
+    #[serde(default)]
+    pub bnet_autologin_enabled: bool,
+    #[serde(default)]
+    pub bnet_autologin_password_only: bool,
+    #[serde(default = "default_bnet_autologin_delay")]
+    pub bnet_autologin_delay_sec: u32,
+    #[serde(default = "default_true")]
+    pub auto_shader_cache_enabled: bool,
+    #[serde(default = "default_shader_cache_dir")]
+    pub shader_cache_dir: String,
+    #[serde(default = "default_shader_cache_max_size")]
+    pub shader_cache_max_size: String,
+    #[serde(default = "default_true")]
+    pub shader_cache_include_mesa: bool,
+    #[serde(default = "default_true")]
+    pub shader_cache_include_dxvk_vkd3d: bool,
+    #[serde(default = "default_true")]
+    pub shader_cache_apply_steam: bool,
+}
+
+fn default_bnet_autologin_delay() -> u32 {
+    8
+}
+
+fn default_shader_cache_dir() -> String {
+    dirs::cache_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("yoru")
+        .join("shaders")
+        .to_string_lossy()
+        .to_string()
+}
+
+fn default_shader_cache_max_size() -> String {
+    "10G".to_string()
+}
+
+fn default_bnet_region() -> String {
+    "eu".to_string()
+}
+
+fn default_bnet_locale() -> String {
+    "ruRU".to_string()
+}
+
+fn default_bnet_install_dir() -> String {
+    let home = dirs::home_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!("{home}/Games/Battle.net")
 }
 
 fn default_true() -> bool {
@@ -384,6 +440,18 @@ impl Default for AppSettings {
             seasonal_effect: "auto".to_string(),
             dvd_screensaver_enabled: true,
             dvd_idle_minutes: 5,
+            bnet_region: default_bnet_region(),
+            bnet_locale: default_bnet_locale(),
+            bnet_install_dir: default_bnet_install_dir(),
+            bnet_autologin_enabled: false,
+            bnet_autologin_password_only: false,
+            bnet_autologin_delay_sec: default_bnet_autologin_delay(),
+            auto_shader_cache_enabled: true,
+            shader_cache_dir: default_shader_cache_dir(),
+            shader_cache_max_size: default_shader_cache_max_size(),
+            shader_cache_include_mesa: true,
+            shader_cache_include_dxvk_vkd3d: true,
+            shader_cache_apply_steam: true,
         }
     }
 }

@@ -1,7 +1,6 @@
 use crate::db::Database;
 use crate::importers::steam::find_steam_roots;
 use crate::models::{AppSettings, GameLaunchTarget, PrefixSnapshot, PrefixStatus, ShaderCacheEntry};
-use crate::runners::shader_cache_dirs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -316,9 +315,9 @@ pub fn list_shader_caches(db: &Database, settings: &AppSettings) -> Result<Vec<S
     let mut result = Vec::new();
 
     for g in games {
-        let (dxvk_dir, vkd3d_dir) = shader_cache_dirs(&g.id);
-        let dxvk_bytes = dir_size(&dxvk_dir);
-        let vkd3d_bytes = dir_size(&vkd3d_dir);
+        let sdirs = crate::runners::resolve_game_shader_dirs(settings, &g.id);
+        let dxvk_bytes = dir_size(&sdirs.dxvk) + dir_size(&sdirs.mesa) + dir_size(&sdirs.nvidia);
+        let vkd3d_bytes = dir_size(&sdirs.vkd3d);
         let mut steam_bytes = 0u64;
         if let Some(ref app_id) = g.steam_app_id {
             for root in &steam_roots {
@@ -350,10 +349,10 @@ pub fn clear_shader_cache(
     game_id: &str,
 ) -> Result<u64, String> {
     let game = db.get_game(game_id)?;
-    let (dxvk_dir, vkd3d_dir) = shader_cache_dirs(game_id);
+    let sdirs = crate::runners::resolve_game_shader_dirs(settings, game_id);
     let mut freed = 0u64;
 
-    for d in [&dxvk_dir, &vkd3d_dir] {
+    for d in [&sdirs.dxvk, &sdirs.vkd3d, &sdirs.mesa, &sdirs.nvidia] {
         if d.exists() {
             freed += dir_size(d);
             let _ = std::fs::remove_dir_all(d);
@@ -371,4 +370,244 @@ pub fn clear_shader_cache(
     }
 
     Ok(freed)
+}
+
+/// Builds the Steam `LaunchOptions` prefix for a game's isolated shader cache.
+fn build_steam_shader_env_prefix(settings: &AppSettings, game_id: &str) -> String {
+    let sdirs = crate::runners::resolve_game_shader_dirs(settings, game_id);
+    let mut parts: Vec<String> = Vec::new();
+    if settings.shader_cache_include_mesa {
+        let _ = std::fs::create_dir_all(&sdirs.mesa);
+        let _ = std::fs::create_dir_all(&sdirs.nvidia);
+        let max_sz = if settings.shader_cache_max_size.eq_ignore_ascii_case("unlimited") {
+            "100G"
+        } else if settings.shader_cache_max_size.trim().is_empty() {
+            "10G"
+        } else {
+            settings.shader_cache_max_size.trim()
+        };
+        parts.push(format!(
+            "MESA_SHADER_CACHE_DIR='{}'",
+            sdirs.mesa.to_string_lossy()
+        ));
+        parts.push(format!("MESA_SHADER_CACHE_MAX_SIZE={max_sz}"));
+        parts.push(format!(
+            "__GL_SHADER_DISK_CACHE_PATH='{}'",
+            sdirs.nvidia.to_string_lossy()
+        ));
+        parts.push("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1".to_string());
+    }
+    if settings.shader_cache_include_dxvk_vkd3d {
+        let _ = std::fs::create_dir_all(&sdirs.dxvk);
+        let _ = std::fs::create_dir_all(&sdirs.vkd3d);
+        parts.push(format!(
+            "DXVK_STATE_CACHE_PATH='{}'",
+            sdirs.dxvk.to_string_lossy()
+        ));
+        parts.push(format!(
+            "VKD3D_SHADER_CACHE_PATH='{}'",
+            sdirs.vkd3d.to_string_lossy()
+        ));
+    }
+    parts.join(" ")
+}
+
+/// Strips any Yoru-managed shader env vars from an existing Steam LaunchOptions string.
+fn strip_shader_env_tokens(raw: &str) -> String {
+    let prefixes = [
+        "MESA_SHADER_CACHE_DIR=",
+        "MESA_SHADER_CACHE_MAX_SIZE=",
+        "MESA_SHADER_CACHE_DISABLE=",
+        "__GL_SHADER_DISK_CACHE_PATH=",
+        "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=",
+        "DXVK_STATE_CACHE_PATH=",
+        "VKD3D_SHADER_CACHE_PATH=",
+    ];
+    let mut out = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = String::new();
+        let mut in_single = false;
+        for ch in chars.by_ref() {
+            if ch == '\'' {
+                in_single = !in_single;
+                tok.push(ch);
+            } else if ch.is_whitespace() && !in_single {
+                break;
+            } else {
+                tok.push(ch);
+            }
+        }
+        if !prefixes.iter().any(|p| tok.starts_with(p)) {
+            out.push(tok);
+        }
+    }
+    out.join(" ")
+}
+
+/// Injects or removes Yoru's per-game shader cache env vars in Steam's `userdata/*/config/localconfig.vdf`
+/// so Steam games launched via `steam -applaunch` (or directly in Steam) always use the configured
+/// `MESA_SHADER_CACHE_DIR` / `DXVK_STATE_CACHE_PATH` / `VKD3D_SHADER_CACHE_PATH`.
+/// Returns `(updated_apps_count, steam_is_currently_running)`.
+pub fn sync_steam_shader_launch_options(
+    db: &Database,
+    settings: &AppSettings,
+    apply: bool,
+) -> Result<(usize, bool), String> {
+    let games = db.list_games()?;
+    let mut app_to_game: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for g in games {
+        if let Some(aid) = g.steam_app_id.filter(|s| !s.trim().is_empty()) {
+            app_to_game.insert(aid, g.id);
+        }
+    }
+    if app_to_game.is_empty() {
+        return Ok((0, false));
+    }
+
+    let steam_running = Command::new("pgrep")
+        .args(["-x", "steam"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let mut vdf_paths = Vec::new();
+    for root in find_steam_roots(&settings.steam_path) {
+        let ud = root.join("userdata");
+        if let Ok(rd) = std::fs::read_dir(&ud) {
+            for entry in rd.flatten() {
+                let p = entry.path().join("config").join("localconfig.vdf");
+                if p.is_file() {
+                    vdf_paths.push(p);
+                }
+            }
+        }
+    }
+    if vdf_paths.is_empty() {
+        return Err("Не найден Steam localconfig.vdf".to_string());
+    }
+
+    let mut total_updated = 0usize;
+    for vdf_path in vdf_paths {
+        let content = std::fs::read_to_string(&vdf_path)
+            .map_err(|e| format!("Ошибка чтения {}: {e}", vdf_path.display()))?;
+        let lines: Vec<&str> = content.lines().collect();
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 64);
+
+        // Track brace depth & whether we are inside Software -> Valve -> Steam -> apps -> <appid>
+        let mut stack: Vec<String> = Vec::new();
+        let mut pending_key: Option<String> = None;
+        let mut cur_app: Option<(String, usize, bool)> = None; // (app_id, brace_depth, saw_launch_opts)
+        let mut modified = false;
+
+        for line in &lines {
+            let trimmed = line.trim();
+            if trimmed == "{" {
+                let key = pending_key.take().unwrap_or_default();
+                let in_apps = stack.last().map(|s| s.eq_ignore_ascii_case("apps")).unwrap_or(false);
+                stack.push(key.clone());
+                if in_apps && app_to_game.contains_key(&key) {
+                    cur_app = Some((key, stack.len(), false));
+                }
+                out_lines.push((*line).to_string());
+                continue;
+            }
+            if trimmed == "}" {
+                if let Some((aid, depth, saw_lo)) = cur_app.clone() {
+                    if stack.len() == depth {
+                        if apply && !saw_lo {
+                            if let Some(gid) = app_to_game.get(&aid) {
+                                let prefix = build_steam_shader_env_prefix(settings, gid);
+                                if !prefix.is_empty() {
+                                    let indent = line
+                                        .chars()
+                                        .take_while(|c| c.is_whitespace())
+                                        .collect::<String>();
+                                    out_lines.push(format!(
+                                        "{indent}\t\"LaunchOptions\"\t\t\"{prefix} %command%\""
+                                    ));
+                                    total_updated += 1;
+                                    modified = true;
+                                }
+                            }
+                        }
+                        cur_app = None;
+                    }
+                }
+                stack.pop();
+                pending_key = None;
+                out_lines.push((*line).to_string());
+                continue;
+            }
+
+            // Parse `"Key"` or `"Key"  "Value"`
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                if let Some(end_k) = rest.find('"') {
+                    let key = &rest[..end_k];
+                    let after_k = rest[end_k + 1..].trim();
+                    if after_k.is_empty() {
+                        pending_key = Some(key.to_string());
+                    } else if let Some(val_rest) = after_k.strip_prefix('"') {
+                        if key.eq_ignore_ascii_case("LaunchOptions") {
+                            if let Some((ref aid, depth, ref mut saw_lo)) = cur_app {
+                                if stack.len() == depth {
+                                    *saw_lo = true;
+                                    let existing_val = val_rest.strip_suffix('"').unwrap_or(val_rest);
+                                    let cleaned = strip_shader_env_tokens(existing_val);
+                                    let new_val = if apply {
+                                        if let Some(gid) = app_to_game.get(aid) {
+                                            let prefix = build_steam_shader_env_prefix(settings, gid);
+                                            if prefix.is_empty() {
+                                                cleaned
+                                            } else if cleaned.is_empty() {
+                                                format!("{prefix} %command%")
+                                            } else if cleaned.contains("%command%") {
+                                                format!("{prefix} {cleaned}")
+                                            } else {
+                                                format!("{prefix} %command% {cleaned}")
+                                            }
+                                        } else {
+                                            cleaned
+                                        }
+                                    } else if cleaned.trim() == "%command%" {
+                                        String::new()
+                                    } else {
+                                        cleaned
+                                    };
+                                    let indent = line
+                                        .chars()
+                                        .take_while(|c| c.is_whitespace())
+                                        .collect::<String>();
+                                    out_lines.push(format!(
+                                        "{indent}\"LaunchOptions\"\t\t\"{new_val}\""
+                                    ));
+                                    if new_val != existing_val {
+                                        total_updated += 1;
+                                        modified = true;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out_lines.push((*line).to_string());
+        }
+
+        if modified {
+            let mut joined = out_lines.join("\n");
+            if content.ends_with('\n') {
+                joined.push('\n');
+            }
+            std::fs::write(&vdf_path, joined)
+                .map_err(|e| format!("Ошибка записи {}: {e}", vdf_path.display()))?;
+        }
+    }
+
+    Ok((total_updated, steam_running))
 }

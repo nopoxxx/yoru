@@ -709,6 +709,158 @@ impl Database {
         Ok(game_id)
     }
 
+    /// Adds or merges a Battle.net launch target into the library.
+    /// Automatically attaches to an existing game card (e.g. Steam Overwatch) when `steam_app_id`
+    /// or normalized title matches, enabling 1-game multi-source switching (`Steam` + `Battle.net`).
+    /// Returns `(game_id, merged_into_existing)`.
+    pub fn add_or_merge_bnet_target(
+        &self,
+        product: &str,
+        region: &str,
+        locale: &str,
+        title: &str,
+        steam_app_id: Option<&str>,
+        install_dir: &str,
+        exe_path: Option<&str>,
+        is_installed: bool,
+    ) -> Result<(String, bool), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let prod_lc = product.trim().to_ascii_lowercase();
+        let reg_lc = region.trim().to_ascii_lowercase();
+
+        let existing_gid: Option<String> = steam_app_id
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|aid| {
+                conn.query_row(
+                    "SELECT id FROM games WHERE steam_app_id = ?1 LIMIT 1",
+                    params![aid.trim()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT id FROM games WHERE lower(trim(title)) = lower(trim(?1)) LIMIT 1",
+                    params![title],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+
+        let mut env_map = HashMap::new();
+        env_map.insert("YORU_BNET_PRODUCT".to_string(), prod_lc.clone());
+        env_map.insert("YORU_BNET_REGION".to_string(), reg_lc.clone());
+        env_map.insert("YORU_BNET_LOCALE".to_string(), locale.trim().to_string());
+        let env_json = serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".to_string());
+
+        let label = format!("Battle.net ({})", reg_lc.to_uppercase());
+        let prefix = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("yoru")
+            .join("prefixes")
+            .join(format!("bnet-{prod_lc}"))
+            .to_string_lossy()
+            .to_string();
+
+        let disk_size_bytes = if is_installed {
+            Some(Self::dir_size_fast(install_dir)).filter(|&s| s > 0)
+        } else {
+            None
+        };
+
+        let merged = existing_gid.is_some();
+        let target_id = Uuid::new_v4().to_string();
+
+        let game_id = if let Some(gid) = existing_gid {
+            // Check if a bnet target for this product already exists on this game
+            let existing_tid: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM game_launch_targets
+                     WHERE game_id = ?1 AND runner_type = 'bnet'
+                       AND (install_dir = ?2 OR env_json LIKE ?3)
+                     LIMIT 1",
+                    params![gid, install_dir, format!("%\"{prod_lc}\"%")],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+
+            if let Some(tid) = existing_tid {
+                conn.execute(
+                    "UPDATE game_launch_targets
+                     SET label = ?1, exe_path = COALESCE(?2, exe_path), install_dir = ?3,
+                         disk_size_bytes = COALESCE(?4, disk_size_bytes),
+                         env_json = ?5, is_installed = ?6
+                     WHERE id = ?7",
+                    params![
+                        label,
+                        exe_path,
+                        install_dir,
+                        disk_size_bytes,
+                        env_json,
+                        if is_installed { 1 } else { 0 },
+                        tid
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                return Ok((gid, true));
+            }
+            gid
+        } else {
+            let gid = Uuid::new_v4().to_string();
+            let clean_app_id = steam_app_id.map(str::trim).filter(|s| !s.is_empty());
+            let cover = clean_app_id.map(|id| {
+                format!(
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg"
+                )
+            });
+            let hero = clean_app_id.map(|id| {
+                format!(
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/library_hero.jpg"
+                )
+            });
+            let logo = clean_app_id.map(|id| {
+                format!(
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/logo.png"
+                )
+            });
+            conn.execute(
+                "INSERT INTO games (
+                    id, title, steam_app_id, cover_path, hero_path, logo_path, default_target_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![gid, title.trim(), clean_app_id, cover, hero, logo, target_id],
+            )
+            .map_err(|e| e.to_string())?;
+            gid
+        };
+
+        conn.execute(
+            "INSERT INTO game_launch_targets (
+                id, game_id, label, runner_type, exe_path, install_dir, disk_size_bytes,
+                wine_prefix, env_json, use_gamemode, is_installed
+             ) VALUES (?1, ?2, ?3, 'bnet', ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+            params![
+                target_id,
+                game_id,
+                label,
+                exe_path,
+                install_dir,
+                disk_size_bytes,
+                prefix,
+                env_json,
+                if is_installed { 1 } else { 0 }
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok((game_id, merged))
+    }
+
     fn dir_size_fast(path: &str) -> i64 {
         let mut total: u64 = 0;
         for entry in walkdir::WalkDir::new(path).max_depth(4).into_iter().flatten() {

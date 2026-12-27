@@ -8,6 +8,7 @@ use yoru_core::db::Database;
 pub enum TrayCommand {
     Show,
     LaunchGame(String),
+    BnetAutoLogin,
     Quit,
 }
 
@@ -63,6 +64,18 @@ impl ksni::Tray for YoruTray {
             }
             items.push(MenuItem::Separator);
         }
+
+        items.push(
+            StandardItem {
+                label: "🔑 Ввести логин Battle.net".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayCommand::BnetAutoLogin);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(MenuItem::Separator);
 
         items.push(
             StandardItem {

@@ -2035,6 +2035,200 @@ impl YoruApp {
                         ),
                 );
 
+                // Card 1.5: Battle.net (.build.info scanner; full install catalog moved to Downloads -> Каталоги)
+                let bnet_locale = self.settings.bnet_locale.clone();
+                let bnet_install_root = self.settings.bnet_install_dir.clone();
+                let mut bnet_card = div()
+                    .p_5()
+                    .rounded_2xl()
+                    .bg(t.surface_container)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .p_3()
+                                            .rounded_xl()
+                                            .bg(rgba(0x00aeff1f))
+                                            .child(
+                                                svg()
+                                                    .path("icons/gamepad-2.svg")
+                                                    .size(px(20.0))
+                                                    .text_color(rgb(0x38bdf8)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child("Battle.net — Импорт установленных (.build.info)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_secondary)
+                                                    .child("Находит уже установленные игры Battle.net на дисках и склеивает их со Steam. Установка новых игр — в Загрузках → Каталоги."),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("tools-bnet-open-cat")
+                                            .px_3p5()
+                                            .py_2()
+                                            .rounded_xl()
+                                            .cursor_pointer()
+                                            .bg(t.primary)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.on_primary)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.section = crate::NavSection::Downloads;
+                                                this.dl_tab = "catalog";
+                                                this.dl_source_filter = Some("Battle.net".to_string());
+                                                this.trigger_page_transition();
+                                                cx.notify();
+                                            }))
+                                            .child("Каталог"),
+                                    )
+                                    .child({
+                                        let root_scan = bnet_install_root.clone();
+                                        div()
+                                            .id("tools-bnet-scan")
+                                            .px_3p5()
+                                            .py_2()
+                                            .rounded_xl()
+                                            .cursor_pointer()
+                                            .bg(glass_pill_bg)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .hover(|s| s.border_color(t.primary))
+                                            .text_xs()
+                                            .text_color(t.text_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut roots = vec![std::path::PathBuf::from(&root_scan)];
+                                                for d in &this.settings.library_disks {
+                                                    roots.push(std::path::PathBuf::from(d));
+                                                }
+                                                let found = yoru_core::bnet::scan_installed_bnet_games(&roots);
+                                                let n = found.len();
+                                                this.bnet_scanned = found;
+                                                this.toast(format!("Найдено установленных Battle.net игр: {n}"));
+                                                cx.notify();
+                                            }))
+                                            .child("Найти .build.info")
+                                    }),
+                            ),
+                    );
+
+                if !self.bnet_scanned.is_empty() {
+                    let mut scanned_box = div().flex().flex_col().gap_2();
+                    for item in &self.bnet_scanned {
+                        let it = item.clone();
+                        let loc_c = bnet_locale.clone();
+                        scanned_box = scanned_box.child(
+                            div()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(rgba(0x00aeff14))
+                                .border_1()
+                                .border_color(rgba(0x00aeff44))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child(format!("{} (v{})", it.title, it.version)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .child(it.install_dir.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("bnet-imp-{}", it.product)))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .bg(t.primary)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.on_primary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match this.db.add_or_merge_bnet_target(
+                                                &it.product,
+                                                &it.branch,
+                                                &loc_c,
+                                                &it.title,
+                                                it.steam_app_id.as_deref(),
+                                                &it.install_dir,
+                                                it.exe_path.as_deref(),
+                                                it.exe_path.is_some(),
+                                            ) {
+                                                Ok((_, merged)) => {
+                                                    this.refresh_data();
+                                                    this.toast(if merged {
+                                                        format!("{}: добавлен источник Battle.net!", it.title)
+                                                    } else {
+                                                        format!("{} добавлена в библиотеку", it.title)
+                                                    });
+                                                }
+                                                Err(e) => this.toast(e),
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Добавить"),
+                                ),
+                        );
+                    }
+                    bnet_card = bnet_card.child(scanned_box);
+                }
+
+                page = page.child(bnet_card);
+
                 // Card 2: Lutris & Heroic Import
                 let ext_count = self.external_games.len();
                 page = page.child(
