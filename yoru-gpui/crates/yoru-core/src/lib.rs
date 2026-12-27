@@ -15,3 +15,4 @@ pub mod prefix_tools;
 pub mod runners;
 pub mod theme_sync;
 pub mod vdf;
+pub mod workshop;

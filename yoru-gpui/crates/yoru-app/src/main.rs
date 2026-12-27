@@ -204,6 +204,15 @@ struct YoruApp {
     bnet_email_draft: String,
     bnet_pass_draft: String,
     bnet_has_saved_pass: bool,
+
+    // Steam Workshop ("Мастерская")
+    workshop_open: bool,
+    workshop_loading: bool,
+    workshop_query: String,
+    workshop_search_focused: bool,
+    workshop_sort: yoru_core::workshop::WorkshopSort,
+    workshop_items: Vec<yoru_core::workshop::WorkshopItem>,
+    workshop_downloading: HashSet<String>,
 }
 
 impl Focusable for YoruApp {
@@ -472,6 +481,13 @@ impl YoruApp {
             bnet_email_draft: bnet_saved_email.unwrap_or_default(),
             bnet_pass_draft: String::new(),
             bnet_has_saved_pass,
+            workshop_open: false,
+            workshop_loading: false,
+            workshop_query: String::new(),
+            workshop_search_focused: false,
+            workshop_sort: yoru_core::workshop::WorkshopSort::Trending,
+            workshop_items: Vec::new(),
+            workshop_downloading: HashSet::new(),
         }
     }
 
@@ -1063,6 +1079,37 @@ impl YoruApp {
             }
             return;
         }
+        if self.section == NavSection::Library
+            && self.selected_game_id.is_some()
+            && self.workshop_search_focused
+        {
+            if key == "escape" {
+                self.workshop_search_focused = false;
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                if let Some(aid) = self
+                    .selected_game_id
+                    .as_deref()
+                    .and_then(|gid| self.games.iter().find(|g| g.id == gid))
+                    .and_then(|g| g.steam_app_id.clone())
+                {
+                    self.fetch_workshop_items(aid, cx);
+                }
+                return;
+            }
+            if key == "backspace" {
+                self.workshop_query.pop();
+                cx.notify();
+            } else if let Some(ref ch) = event.keystroke.key_char {
+                if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                    self.workshop_query.push_str(ch);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if !self.search_focused || self.section != NavSection::Library || self.selected_game_id.is_some() {
             return;
         }
@@ -1240,11 +1287,58 @@ impl YoruApp {
         .detach();
     }
 
+    fn fetch_workshop_items(&mut self, app_id: String, cx: &mut Context<Self>) {
+        if self.workshop_loading {
+            return;
+        }
+        self.workshop_loading = true;
+        let query = self.workshop_query.clone();
+        let sort = self.workshop_sort;
+        let api_key = self.settings.steam_api_key.clone();
+        let steam_path = self.settings.steam_path.clone();
+        let bg = cx.background_executor().clone();
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let res = bg
+                .spawn(async move {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    rt.block_on(yoru_core::workshop::query_workshop(
+                        &app_id,
+                        &query,
+                        sort,
+                        1,
+                        &api_key,
+                        &steam_path,
+                    ))
+                })
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                app.workshop_loading = false;
+                match res {
+                    Ok(items) => {
+                        app.workshop_items = items;
+                    }
+                    Err(e) => app.toast(format!("Мастерская: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_game(&mut self, game: &Game, cx: &mut Context<Self>) {
         self.sfx(audio_sfx::SfxKind::Click);
         self.selected_game_id = Some(game.id.clone());
         self.section = NavSection::Library;
         self.search_focused = false;
+        self.workshop_open = false;
+        self.workshop_loading = false;
+        self.workshop_query.clear();
+        self.workshop_search_focused = false;
+        self.workshop_items.clear();
         self.game_backups = backups::list_save_backups(&game.id);
         self.game_achievements = self.db.list_game_achievements(&game.id).unwrap_or_default();
         self.game_sessions = self
@@ -4806,6 +4900,501 @@ impl YoruApp {
         }
 
         body = body.child(div().flex().gap_6().child(left_col).child(right_col));
+
+        // 5. Steam Workshop ("Мастерская") full-width collapsible section
+        if !is_mc {
+            if let Some(ref aid) = game.steam_app_id.clone().filter(|s| !s.trim().is_empty()) {
+                let installed_map = yoru_core::workshop::scan_installed_workshop_mods(
+                    aid,
+                    &self.settings.steam_path,
+                );
+                let installed_cnt = installed_map.len();
+                let aid_open = aid.clone();
+                let aid_search = aid.clone();
+                let aid_dir = aid.clone();
+
+                let mut ws_panel = div()
+                    .p_5()
+                    .rounded_2xl()
+                    .bg(glass_panel_bg)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        svg()
+                                            .path("icons/layers.svg")
+                                            .size(px(18.0))
+                                            .text_color(t.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text_primary)
+                                            .child("Мастерская (Steam Workshop)"),
+                                    )
+                                    .when(installed_cnt > 0, |el| {
+                                        let aid_inst = aid.clone();
+                                        let is_inst_tab = self.workshop_open
+                                            && self.workshop_sort
+                                                == yoru_core::workshop::WorkshopSort::Installed;
+                                        el.child(
+                                            div()
+                                                .id("ws-installed-badge")
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_lg()
+                                                .cursor_pointer()
+                                                .bg(if is_inst_tab {
+                                                    t.primary
+                                                } else {
+                                                    t.primary_alpha(0.22)
+                                                })
+                                                .border_1()
+                                                .border_color(t.primary_alpha(0.55))
+                                                .hover(|s| s.bg(t.primary_alpha(0.35)))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if is_inst_tab {
+                                                    t.on_primary
+                                                } else {
+                                                    t.primary
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.workshop_open = true;
+                                                    this.workshop_sort =
+                                                        yoru_core::workshop::WorkshopSort::Installed;
+                                                    this.fetch_workshop_items(aid_inst.clone(), cx);
+                                                }))
+                                                .child(format!("Установлено: {installed_cnt}")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("ws-open-folder")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_xl()
+                                            .cursor_pointer()
+                                            .bg(glass_pill_bg)
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .hover(|s| s.border_color(t.primary))
+                                            .text_xs()
+                                            .text_color(t.text_primary)
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let mut target_dir = yoru_core::workshop::yoru_workshop_dir(&aid_dir);
+                                                let yoru_has_files = std::fs::read_dir(&target_dir)
+                                                    .map(|mut rd| rd.next().is_some())
+                                                    .unwrap_or(false);
+                                                if !yoru_has_files {
+                                                    // If Steam already has workshop mods for this game, open Steam's workshop folder!
+                                                    let inst = yoru_core::workshop::scan_installed_workshop_mods(
+                                                        &aid_dir,
+                                                        &this.settings.steam_path,
+                                                    );
+                                                    if let Some(first_mod_dir) = inst.values().next() {
+                                                        if let Some(parent) = first_mod_dir.parent() {
+                                                            target_dir = parent.to_path_buf();
+                                                        }
+                                                    }
+                                                }
+                                                let _ = std::fs::create_dir_all(&target_dir);
+                                                open_folder_in_fm(&target_dir);
+                                            }))
+                                            .child("Папка модов"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ws-toggle-btn")
+                                            .px_3p5()
+                                            .py_1p5()
+                                            .rounded_xl()
+                                            .cursor_pointer()
+                                            .bg(t.primary)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.on_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.workshop_open = !this.workshop_open;
+                                                if this.workshop_open && this.workshop_items.is_empty() {
+                                                    this.fetch_workshop_items(aid_open.clone(), cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(if self.workshop_open {
+                                                "Свернуть"
+                                            } else {
+                                                "Открыть Мастерскую"
+                                            }),
+                                    ),
+                            ),
+                    );
+
+                if self.workshop_open {
+                    // Search + Sort bar
+                    let mut sort_row = div().flex().items_center().gap_1p5();
+                    for (sort_val, lbl) in [
+                        (yoru_core::workshop::WorkshopSort::Trending, "Популярные"),
+                        (yoru_core::workshop::WorkshopSort::TopRated, "Топ рейтинга"),
+                        (yoru_core::workshop::WorkshopSort::MostRecent, "Новые"),
+                        (yoru_core::workshop::WorkshopSort::Installed, "Установленные"),
+                    ] {
+                        let active = self.workshop_sort == sort_val;
+                        let aid_s = aid.clone();
+                        sort_row = sort_row.child(
+                            div()
+                                .id(SharedString::from(format!("ws-sort-{lbl}")))
+                                .px_3()
+                                .py_1p5()
+                                .rounded_xl()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    t.primary_alpha(0.24)
+                                } else {
+                                    gpui::Hsla::from(rgba(0x00000040))
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    t.primary
+                                } else {
+                                    gpui::Hsla::from(rgba(0xffffff18))
+                                })
+                                .text_xs()
+                                .text_color(t.text_primary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.workshop_sort = sort_val;
+                                    this.fetch_workshop_items(aid_s.clone(), cx);
+                                }))
+                                .child(lbl),
+                        );
+                    }
+
+                    ws_panel = ws_panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(div().flex_1().child(ui::text_input(
+                                t,
+                                "ws-search-input",
+                                &self.workshop_query,
+                                "Поиск модов в Steam Workshop (Enter)...",
+                                self.workshop_search_focused,
+                                false,
+                                Some("icons/search.svg"),
+                                cx.listener(|this, _, window, cx| {
+                                    this.workshop_search_focused = true;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )))
+                            .child(
+                                div()
+                                    .id("ws-search-go")
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .cursor_pointer()
+                                    .bg(t.primary)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.on_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fetch_workshop_items(aid_search.clone(), cx);
+                                    }))
+                                    .child(if self.workshop_loading {
+                                        "Поиск..."
+                                    } else {
+                                        "Найти"
+                                    }),
+                            )
+                            .child(sort_row),
+                    );
+
+                    if self.workshop_loading && self.workshop_items.is_empty() {
+                        ws_panel = ws_panel.child(
+                            div()
+                                .py_6()
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .child("Загрузка модов из Steam Workshop..."),
+                        );
+                    } else if self.workshop_items.is_empty() {
+                        ws_panel = ws_panel.child(
+                            div()
+                                .py_6()
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .child("Для этой игры моды не найдены (или у неё нет Steam Workshop)."),
+                        );
+                    } else {
+                        let mut grid = div().flex().flex_col().gap_2p5();
+                        for pair in self.workshop_items.chunks(2) {
+                            let mut row = div().flex().gap_2p5();
+                            for item in pair {
+                                let is_dl = self.workshop_downloading.contains(&item.id);
+                                let inst_path = item
+                                    .installed_path
+                                    .clone()
+                                    .or_else(|| installed_map.get(&item.id).map(|p| p.to_string_lossy().to_string()));
+                                let subs_str = if item.subscriptions >= 1000 {
+                                    format!("{:.1}K", item.subscriptions as f64 / 1000.0)
+                                } else {
+                                    item.subscriptions.to_string()
+                                };
+                                let meta_str = format!(
+                                    "{}  •  ★ {}",
+                                    if item.file_size > 0 {
+                                        format_bytes(item.file_size as i64)
+                                    } else {
+                                        "—".to_string()
+                                    },
+                                    subs_str
+                                );
+
+                                let aid_dl = item.app_id.clone();
+                                let iid_dl = item.id.clone();
+                                let title_dl = item.title.clone();
+                                let thumb_el = if let Some(ref tp) = item.thumb_path {
+                                    img(std::path::PathBuf::from(tp))
+                                        .w(px(74.0))
+                                        .h(px(74.0))
+                                        .rounded_xl()
+                                        .object_fit(gpui::ObjectFit::Cover)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w(px(74.0))
+                                        .h(px(74.0))
+                                        .rounded_xl()
+                                        .bg(rgba(0xffffff0d))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .path("icons/layers.svg")
+                                                .size(px(22.0))
+                                                .text_color(t.text_secondary),
+                                        )
+                                        .into_any_element()
+                                };
+
+                                let mut actions = div().flex().items_center().gap_1p5();
+                                if let Some(ref ipath) = inst_path {
+                                    let p_open = ipath.clone();
+                                    let p_rm = ipath.clone();
+                                    let iid_rm = item.id.clone();
+                                    actions = actions
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_lg()
+                                                .bg(rgba(0x22c55e22))
+                                                .text_xs()
+                                                .text_color(rgb(0x86efac))
+                                                .child("✓ Установлен"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("ws-dir-{}", item.id)))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_lg()
+                                                .cursor_pointer()
+                                                .bg(glass_pill_bg)
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .text_xs()
+                                                .text_color(t.text_primary)
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    open_folder_in_fm(std::path::Path::new(&p_open));
+                                                }))
+                                                .child("Папка"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("ws-rm-{}", item.id)))
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_lg()
+                                                .cursor_pointer()
+                                                .bg(t.error_alpha(0.18))
+                                                .text_xs()
+                                                .text_color(rgb(0xfca5a5))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match yoru_core::workshop::remove_workshop_item(
+                                                        std::path::Path::new(&p_rm),
+                                                    ) {
+                                                        Ok(()) => {
+                                                            for it in &mut this.workshop_items {
+                                                                if it.id == iid_rm {
+                                                                    it.installed_path = None;
+                                                                }
+                                                            }
+                                                            this.toast("Мод удалён");
+                                                        }
+                                                        Err(e) => this.toast(e),
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("Удалить"),
+                                        );
+                                } else {
+                                    actions = actions.child(
+                                        div()
+                                            .id(SharedString::from(format!("ws-dl-{}", item.id)))
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(if is_dl {
+                                                gpui::Hsla::from(rgba(0xffffff18))
+                                            } else {
+                                                t.primary
+                                            })
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(if is_dl {
+                                                t.text_secondary
+                                            } else {
+                                                t.on_primary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.workshop_downloading.contains(&iid_dl) {
+                                                    return;
+                                                }
+                                                this.workshop_downloading.insert(iid_dl.clone());
+                                                let aid_c = aid_dl.clone();
+                                                let iid_c = iid_dl.clone();
+                                                let iid_done = iid_dl.clone();
+                                                let t_done = title_dl.clone();
+                                                let bg = cx.background_executor().clone();
+                                                this.toast(format!("Скачиваю мод «{title_dl}» через SteamCMD..."));
+                                                cx.notify();
+                                                cx.spawn(async move |view, cx| {
+                                                    let res = bg
+                                                        .spawn(async move {
+                                                            let rt = tokio::runtime::Builder::new_current_thread()
+                                                                .enable_all()
+                                                                .build()
+                                                                .map_err(|e| e.to_string())?;
+                                                            rt.block_on(
+                                                                yoru_core::workshop::download_workshop_item(
+                                                                    &aid_c, &iid_c,
+                                                                ),
+                                                            )
+                                                        })
+                                                        .await;
+                                                    let _ = view.update(cx, |app, cx| {
+                                                        app.workshop_downloading.remove(&iid_done);
+                                                        match res {
+                                                            Ok(dest) => {
+                                                                let p_str = dest.to_string_lossy().to_string();
+                                                                for it in &mut app.workshop_items {
+                                                                    if it.id == iid_done {
+                                                                        it.installed_path = Some(p_str.clone());
+                                                                    }
+                                                                }
+                                                                app.toast(format!("Мод «{t_done}» установлен!"));
+                                                            }
+                                                            Err(e) => app.toast(e),
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child(if is_dl {
+                                                "Скачивание..."
+                                            } else {
+                                                "Установить"
+                                            }),
+                                    );
+                                }
+
+                                row = row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .p_3()
+                                        .rounded_xl()
+                                        .bg(rgba(0x00000040))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff12))
+                                        .flex()
+                                        .gap_3()
+                                        .child(thumb_el)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .text_color(t.text_primary)
+                                                                .truncate()
+                                                                .child(item.title.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(t.text_secondary)
+                                                                .child(meta_str),
+                                                        ),
+                                                )
+                                                .child(actions),
+                                        ),
+                                );
+                            }
+                            if pair.len() == 1 {
+                                row = row.child(div().flex_1());
+                            }
+                            grid = grid.child(row);
+                        }
+                        ws_panel = ws_panel.child(grid);
+                    }
+                }
+
+                body = body.child(ws_panel);
+            }
+        }
         let scroll_page = page.child(div().w_full().flex_shrink_0().flex().justify_center().child(body));
         // Floating Back button pinned absolute to top-left so it follows scroll
         div()
@@ -10294,6 +10883,28 @@ fn stat_card(t: &YoruTheme, label: &'static str, value: String) -> impl IntoElem
                 .text_color(t.text_primary)
                 .child(value),
         )
+}
+
+fn open_folder_in_fm(path: &std::path::Path) {
+    let mut path_env = std::env::var("PATH").unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local/bin").to_string_lossy().to_string();
+        if !path_env.split(':').any(|p| p == local_bin) {
+            path_env = format!("{local_bin}:{path_env}");
+        }
+    }
+    let ok = std::process::Command::new("xdg-open")
+        .env("PATH", &path_env)
+        .arg(path)
+        .spawn()
+        .is_ok();
+    if !ok {
+        for fm in ["nautilus", "dolphin", "thunar"] {
+            if std::process::Command::new(fm).arg(path).spawn().is_ok() {
+                break;
+            }
+        }
+    }
 }
 
 fn runner_badge_label(g: &Game) -> &'static str {
